@@ -13,13 +13,16 @@
 # Colours are the exact values from kubeos.in (assets/style.css :root) and the
 # dashboard theme, so the installer matches the rest of the product.
 
+import fcntl
 import glob
 import json
 import mmap
 import os
 import select
 import struct
+import subprocess
 import sys
+import threading
 import time
 
 from PIL import Image, ImageDraw, ImageFont
@@ -96,8 +99,31 @@ class Framebuffer:
 
 
 def fcntl_ioctl(fd, request, size):
-    import fcntl
     return fcntl.ioctl(fd, request, b"\0" * size)
+
+
+KDSETMODE = 0x4B3A
+KD_GRAPHICS = 0x1
+
+
+class Console:
+    """Puts the virtual terminal in graphics mode so the kernel console stops
+    drawing over the framebuffer, and restores it on the way out."""
+
+    def __init__(self, tty="/dev/tty1"):
+        self.fd = None
+        try:
+            self.fd = os.open(tty, os.O_RDWR)
+        except OSError:
+            pass
+
+    def mode(self, graphics):
+        if self.fd is None:
+            return
+        try:
+            fcntl.ioctl(self.fd, KDSETMODE, KD_GRAPHICS if graphics else 0)
+        except OSError:
+            pass
 
 
 # ------------------------------------------------------------------ input ----
@@ -213,6 +239,10 @@ class Installer:
         self.focus = 0
         self.screens = self.build_screens()
         self.message = ""
+        self.installing = False
+        self.progress = []
+        self.done = False
+        self.failed = False
 
     # -- data the screens offer ------------------------------------------------
     @staticmethod
@@ -366,12 +396,8 @@ class Installer:
         return data
 
     # -- drawing ---------------------------------------------------------------
-    def render(self, width, height):
-        img = Image.new("RGB", (width, height), BG)
-        d = ImageDraw.Draw(img)
-        pad = max(28, width // 40)
-
-        # header: the wordmark, drawn in lime with the site's letter spacing
+    def header(self, d, width, height, pad, counter=""):
+        """The wordmark centred at the top, the rule under it, the page counter."""
         f_mark = font(FONT_BOLD, max(26, height // 26))
         gap = max(2, width // 400)
         mark_w = sum(d.textlength(ch, font=f_mark) for ch in "KUBEOS") + gap * 5
@@ -380,13 +406,19 @@ class Installer:
             d.text((x, pad - 6), ch, font=f_mark, fill=LIME)
             x += d.textlength(ch, font=f_mark) + gap
         f_small = font(FONT_MONO, max(12, height // 60))
-        d.text((width - pad - d.textlength("%d / %d" % (self.page + 1, len(self.screens)),
-                                           font=f_small), pad),
-               "%d / %d" % (self.page + 1, len(self.screens)), font=f_small, fill=DIM)
+        if counter:
+            d.text((width - pad - d.textlength(counter, font=f_small), pad),
+                   counter, font=f_small, fill=DIM)
         d.line([(pad, pad + f_mark.size + 10), (width - pad, pad + f_mark.size + 10)],
                fill=LINE, width=1)
+        return pad + f_mark.size + 34
 
-        top = pad + f_mark.size + 34
+    def render(self, width, height):
+        img = Image.new("RGB", (width, height), BG)
+        d = ImageDraw.Draw(img)
+        pad = max(28, width // 40)
+        top = self.header(d, width, height, pad,
+                          "%d / %d" % (self.page + 1, len(self.screens)))
         s = self.screen()
         f_title = font(FONT_BOLD, max(22, height // 30))
         f_body = font(FONT_SANS, max(14, height // 46))
@@ -454,6 +486,12 @@ class Installer:
     # -- the loop --------------------------------------------------------------
     def run(self):
         while True:
+            if self.installing:
+                self.fb.blit(self.render_progress(self.fb.width, self.fb.height))
+                events = self.input.events()
+                if self.done and KEY_ENTER in events:
+                    subprocess.run(["reboot"])
+                continue
             img = self.render(self.fb.width, self.fb.height)
             self.fb.blit(img)
             for code in self.input.events():
@@ -475,8 +513,7 @@ class Installer:
                     self.backspace()
                 elif code == KEY_ENTER:
                     if self.page == len(self.screens) - 1:
-                        self.finish()
-                        return
+                        self.start_install()
                     err = self.validate()
                     if err:
                         self.message = err
@@ -489,19 +526,66 @@ class Installer:
                     if ch:
                         self.type_char(ch)
 
-    def finish(self):
+    def start_install(self):
+        """Hand the answers to the engine and follow its output."""
         out = "/run/kubeos-installer"
         os.makedirs(out, exist_ok=True)
-        with open(os.path.join(out, "answers.json"), "w") as fh:
+        answers_path = os.path.join(out, "answers.json")
+        with open(answers_path, "w") as fh:
             json.dump(self.answers(), fh, indent=2)
-        img = Image.new("RGB", (self.fb.width, self.fb.height), BG)
+        disk = (self.answers().get("Disk") or "").split()
+        disk = disk[0] if disk else ""
+        self.installing = True
+        self.progress = ["installing onto %s" % disk]
+        threading.Thread(target=self.install_worker,
+                         args=(answers_path, disk), daemon=True).start()
+
+    def install_worker(self, answers_path, disk):
+        cmd = ["/usr/bin/kubeos-install-engine", "--answers", answers_path,
+               "--target", disk]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
+            for line in proc.stdout:
+                self.progress.append(line.rstrip())
+                if len(self.progress) > 400:
+                    del self.progress[:200]
+            self.failed = proc.wait() != 0
+        except Exception as exc:                      # noqa: BLE001
+            self.progress.append("could not start the engine: %s" % exc)
+            self.failed = True
+        self.done = True
+
+    def render_progress(self, width, height):
+        img = Image.new("RGB", (width, height), BG)
         d = ImageDraw.Draw(img)
-        f = font(FONT_BOLD, max(24, self.fb.height // 28))
-        msg = "Answers saved - the install engine is the next step"
-        d.text(((self.fb.width - d.textlength(msg, font=f)) // 2,
-                self.fb.height // 2), msg, font=f, fill=LIME)
-        self.fb.blit(img)
-        time.sleep(3)
+        pad = max(28, width // 40)
+        top = self.header(d, width, height, pad, "installing")
+
+        if not self.done:
+            title, colour = "Installing KubeOS", LIME
+        elif self.failed:
+            title, colour = "Install failed", (255, 120, 90)
+        else:
+            title, colour = "Install finished", LIME
+
+        f_title = font(FONT_BOLD, max(22, height // 30))
+        f_line = font(FONT_MONO, max(11, height // 62))
+        d.text((pad, top), title, font=f_title, fill=colour)
+
+        y = top + f_title.size + 22
+        room = max(6, (height - y - pad - 60) // (f_line.size + 4))
+        for line in self.progress[-room:]:
+            d.text((pad, y), line[:160], font=f_line, fill=BODY)
+            y += f_line.size + 4
+
+        f_hint = font(FONT_MONO, max(11, height // 64))
+        if self.done:
+            hint = ("Enter: reboot into the new system" if not self.failed
+                    else "the log is in /run/kubeos-installer/install.log")
+            d.text((pad, height - pad - f_hint.size), hint, font=f_hint,
+                   fill=LIME_BRIGHT if not self.failed else MUTED)
+        return img
 
 
 def main(argv):
@@ -514,11 +598,31 @@ def main(argv):
             app.page = i
             app.focus = 1 if i == 1 else 0
             app.render(1280, 800).save(os.path.join(out, "page-%d.png" % (i + 1)))
+        # and a sample of the progress screen, so the design can be reviewed too
+        app.installing = True
+        app.progress = [
+            "kubeos-install: target /dev/nvme0n1, live root /run/live/medium/live/filesystem.squashfs",
+            "kubeos-install: partitioning /dev/nvme0n1 (GPT: bios_grub, EFI, LVM)",
+            "kubeos-install: LVM: /dev/nvme0n1p3 -> kubeos-vg, lv-swap 4G, lv-root 32G",
+            "kubeos-install: filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition",
+            "kubeos-install: copying the live root onto the disk (this is the long step)",
+            "kubeos-install: writing hostname, hosts, fstab, network and account",
+            "kubeos-install: network: enp1s0 static 192.168.1.50/24 via 192.168.1.1",
+            "kubeos-install: installing GRUB for BIOS and UEFI",
+            "kubeos-install: install finished",
+        ]
+        app.done = True
+        app.render_progress(1280, 800).save(os.path.join(out, "page-progress.png"))
         print("rendered %d pages into %s" % (len(app.screens), out))
         return 0
 
-    app = Installer(fb=Framebuffer())
-    app.run()
+    console = Console()
+    console.mode(True)
+    try:
+        app = Installer(fb=Framebuffer())
+        app.run()
+    finally:
+        console.mode(False)
     return 0
 
 

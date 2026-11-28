@@ -27,11 +27,25 @@ hardware, so it never reads the machine it runs on:
 
     kubeos-installer --png /tmp/preview
 
+## How it runs
+
+The ISO boots the live system with `kubeos.install=1` on the kernel command line;
+`kubeos-installer.service` then starts this UI on tty1 instead of a login prompt.
+There is no separate installer image: the installer runs on the same kernel and
+userspace that gets installed, so there is no driver or firmware mismatch.
+
+## Files
+
+- `kubeos-installer` - the UI (framebuffer, Pillow, no X)
+- `kubeos-install-engine` - writes the answers onto the disk
+
 ## Status
 
-Phase 1: the UI and the answers. It writes `/run/kubeos-installer/answers.json`
-and touches no disk. The install engine (partition, LVM, unsquashfs, GRUB) is the
-next step.
+Both phases work. The engine was tested on a throwaway 5 GiB disk: GPT with
+bios_grub + EFI + LVM PV, VG `kubeos-vg` with `lv-swap` and `lv-root`, the rest of
+the VG left free for the data pool at first boot, 38k files copied from the live
+squashfs, hostname/hosts/fstab/network written, GRUB installed for BIOS and UEFI
+with a generated `grub.cfg`.
 
 ## Colours
 
