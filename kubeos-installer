@@ -43,6 +43,7 @@ DIM = (110, 125, 100)
 LINE = (26, 40, 18)
 RED = (255, 120, 90)
 
+ASSETS = os.environ.get("KUBEOS_INSTALLER_ASSETS", "/usr/share/kubeos/installer")
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 FONT_SANS = os.path.join(FONT_DIR, "DejaVuSans.ttf")
 FONT_BOLD = os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf")
@@ -454,7 +455,7 @@ class Installer:
         """The full language, country and keyboard lists, shipped as data so the
         installer offers what every other distribution offers."""
         try:
-            with open("/usr/share/kubeos/installer/lists.json") as fh:
+            with open(os.path.join(ASSETS, "lists.json")) as fh:
                 data = json.load(fh)
             return data
         except (OSError, ValueError):
@@ -468,12 +469,20 @@ class Installer:
         countries = data["countries"]
         layouts = data["layouts"]
 
+        lang_field = Field("Language", "select", options=langs, values=lang_values)
+        if "English" in langs:
+            lang_field.index = langs.index("English")
+        country_field = Field("Country", "select", options=countries)
+        if "India" in countries:
+            country_field.index = countries.index("India")
+        layout_field = Field("Keyboard layout", "select", options=layouts)
+        if "us" in layouts:
+            layout_field.index = layouts.index("us")
+
         return [
             Screen("Language and keyboard",
                    "Everything on this page is what the installed system will use.",
-                   [Field("Language", "select", options=langs, values=lang_values),
-                    Field("Country", "select", options=countries),
-                    Field("Keyboard layout", "select", options=layouts)],
+                   [lang_field, country_field, layout_field],
                    [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Network",
                    "Pick the adapter that carries the node address, then fill in the address.",
@@ -655,7 +664,7 @@ class Installer:
     def wordmark(self, target_w):
         if self._mark is None:
             try:
-                img = Image.open("/usr/share/kubeos/installer/wordmark.png").convert("RGBA")
+                img = Image.open(os.path.join(ASSETS, "wordmark.png")).convert("RGBA")
                 ratio = target_w / img.width
                 self._mark = img.resize((target_w, max(1, int(img.height * ratio))),
                                         Image.LANCZOS)
@@ -1001,6 +1010,9 @@ class Installer:
 def main(argv):
     if "--png" in argv:
         out = argv[argv.index("--png") + 1]
+        if "--assets" in argv:
+            global ASSETS
+            ASSETS = argv[argv.index("--assets") + 1]
         os.makedirs(out, exist_ok=True)
         app = Installer(fb=None, demo=True)
         for i in range(len(app.screens)):
