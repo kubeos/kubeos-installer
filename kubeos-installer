@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 # ---------------------------------------------------------------- palette ----
 LIME = (163, 240, 0)
@@ -221,15 +221,17 @@ class Input:
 # ---------------------------------------------------------------- widgets ----
 class Field:
     def __init__(self, label, kind="text", value="", options=None, masked=False,
-                 hint=""):
+                 hint="", values=None):
         self.label = label
         self.kind = kind            # "text" | "select"
         self.value = value
         self.options = options or []
+        self.values = values or []  # what a select stores (defaults to the label)
         self.index = 0
         self.masked = masked
         self.hint = hint
         self.sel_all = False        # text: the whole value is selected
+        self.caret = len(value)     # text: where the next character goes
 
     def shown(self):
         if self.kind == "select":
@@ -239,34 +241,72 @@ class Field:
         return self.value
 
     def answer(self):
+        if self.kind == "select" and self.values:
+            return self.values[self.index]
         return self.shown()
 
     def focus(self):
-        """Called when the field gains focus: a text field starts fully selected,
-        so typing replaces the default instead of appending to it."""
-        self.sel_all = self.kind == "text"
+        """A text field starts fully selected, so typing replaces the default; the
+        first arrow key drops the selection and puts the caret where the user
+        asked, which is how every other installer behaves."""
+        if self.kind == "text":
+            self.sel_all = True
+            self.caret = len(self.value)
 
     def type_char(self, ch):
         if self.kind != "text":
             return
         if self.sel_all:
             self.value = ch
+            self.caret = 1
             self.sel_all = False
         else:
-            self.value += ch
+            self.value = self.value[:self.caret] + ch + self.value[self.caret:]
+            self.caret += 1
 
     def backspace(self):
         if self.kind != "text":
             return
         if self.sel_all:
             self.value = ""
+            self.caret = 0
             self.sel_all = False
+        elif self.caret > 0:
+            self.value = self.value[:self.caret - 1] + self.value[self.caret:]
+            self.caret -= 1
+
+    def delete(self):
+        if self.kind != "text":
+            return
+        if self.sel_all:
+            self.value = ""
+            self.caret = 0
+            self.sel_all = False
+        elif self.caret < len(self.value):
+            self.value = self.value[:self.caret] + self.value[self.caret + 1:]
+
+    def left(self):
+        if self.kind != "text":
+            return
+        if self.sel_all:
+            self.sel_all = False
+            self.caret = 0
         else:
-            self.value = self.value[:-1]
+            self.caret = max(0, self.caret - 1)
+
+    def right(self):
+        if self.kind != "text":
+            return
+        if self.sel_all:
+            self.sel_all = False
+            self.caret = len(self.value)
+        else:
+            self.caret = min(len(self.value), self.caret + 1)
 
     def clear(self):
         if self.kind == "text":
             self.value = ""
+            self.caret = 0
             self.sel_all = False
 
 
@@ -287,6 +327,38 @@ class Screen:
 
 
 # --------------------------------------------------------------- the app ----
+def site_background(width, height):
+    """The kubeos.in background: a lime glow at the top centre and the faint grid
+    the site masks into it. Built once and reused, because the blur is slow."""
+    img = Image.new("RGB", (width, height), BG)
+
+    # hero::after - radial lime glow, rgba(163,240,0,.13), blurred
+    glow = Image.new("L", (width, height), 0)
+    gd = ImageDraw.Draw(glow)
+    cx, cy = width // 2, -int(height * 0.30)
+    rx, ry = int(width * 0.42), int(height * 0.42)
+    gd.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=20)
+    glow = glow.filter(ImageFilter.GaussianBlur(max(24, width // 26)))
+    img.paste(Image.new("RGB", (width, height), LIME), (0, 0), glow)
+
+    # hero::before - 56 px grid in rgba(163,240,0,.055), masked to the top
+    grid = Image.new("L", (width, height), 0)
+    gd = ImageDraw.Draw(grid)
+    step = 56
+    for x in range(0, width, step):
+        gd.line([(x, 0), (x, height)], fill=14)
+    for y in range(0, height, step):
+        gd.line([(0, y), (width, y)], fill=14)
+    mask = Image.new("L", (width, height), 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse([cx - int(width * 0.39), cy - int(height * 0.31),
+                cx + int(width * 0.39), cy + int(height * 0.31)], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(max(30, width // 30)))
+    grid = Image.composite(grid, Image.new("L", (width, height), 0), mask)
+    img.paste(Image.new("RGB", (width, height), LIME), (0, 0), grid)
+    return img
+
+
 class Installer:
     def __init__(self, fb=None, demo=False):
         self.fb = fb
@@ -303,6 +375,10 @@ class Installer:
         self.progress = []
         self.done = False
         self.failed = False
+        self.step_no = 0
+        self.step_total = 8
+        self.step_label = "Starting"
+        self._bg = None
 
     # -- data the screens offer ------------------------------------------------
     @staticmethod
@@ -351,17 +427,29 @@ class Installer:
             found.append("/dev/%s  %.1f GiB  %s" % (name, gib, model))
         return found or ["no disk found"]
 
+    @staticmethod
+    def lists():
+        """The full language, country and keyboard lists, shipped as data so the
+        installer offers what every other distribution offers."""
+        try:
+            with open("/usr/share/kubeos/installer/lists.json") as fh:
+                data = json.load(fh)
+            return data
+        except (OSError, ValueError):
+            return {"languages": [{"name": "English", "locale": "en_US"}],
+                    "countries": ["India"], "layouts": ["us"]}
+
     def build_screens(self):
-        langs = ["English", "Deutsch", "Français", "Español", "Italiano",
-                 "Português", "Nederlands", "Polski", "Русский", "日本語"]
-        countries = ["India", "United States", "United Kingdom", "Germany", "France",
-                     "Spain", "Italy", "Netherlands", "Poland", "Japan"]
-        layouts = ["us", "uk", "de", "fr", "es", "it", "nl", "pl", "ru", "jp"]
+        data = self.lists()
+        langs = [l["name"] for l in data["languages"]]
+        lang_values = [l["locale"] for l in data["languages"]]
+        countries = data["countries"]
+        layouts = data["layouts"]
 
         return [
             Screen("Language and keyboard",
                    "Everything on this page is what the installed system will use.",
-                   [Field("Language", "select", options=langs),
+                   [Field("Language", "select", options=langs, values=lang_values),
                     Field("Country", "select", options=countries),
                     Field("Keyboard layout", "select", options=layouts)],
                    [Button("Back", "back"), Button("Next", "next", primary=True)]),
@@ -529,12 +617,19 @@ class Installer:
 
     def draw_cursor(self, d):
         x, y = self.mouse
-        d.polygon([(x, y), (x, y + 16), (x + 4, y + 12), (x + 7, y + 18),
-                   (x + 10, y + 16), (x + 7, y + 10), (x + 12, y + 10)],
+        s = 1.8                                   # a cursor you can actually see
+        pts = [(0, 0), (0, 17), (4.5, 13), (7.5, 20), (10.5, 18.5), (7.5, 12),
+               (13, 12)]
+        d.polygon([(x + px * s, y + py * s) for px, py in pts],
                   fill=TEXT, outline=BG)
 
+    def background(self, width, height):
+        if self._bg is None or self._bg.size != (width, height):
+            self._bg = site_background(width, height)
+        return self._bg.copy()
+
     def render(self, width, height):
-        img = Image.new("RGB", (width, height), BG)
+        img = self.background(width, height)
         d = ImageDraw.Draw(img)
         pad = max(28, width // 40)
         self.hit = []
@@ -574,6 +669,13 @@ class Installer:
                                 fill=LIME_DEEP)
                 d.text((pad + 14, box_y + (box_h - f_value.size) // 2), text,
                        font=f_value, fill=TEXT if text else DIM)
+                if f.kind == "text" and focused and not f.sel_all:
+                    # a blinking caret where the next character will land
+                    if int(time.time() * 2) % 2 == 0:
+                        shown = f.shown()
+                        cx = pad + 14 + d.textlength(shown[:f.caret], font=f_value)
+                        d.rectangle([cx, box_y + 7, cx + 2, box_y + box_h - 7],
+                                    fill=LIME_BRIGHT)
                 if f.hint and focused:
                     hw = d.textlength(f.hint, font=f_label)
                     vw = d.textlength(text, font=f_value)
@@ -656,7 +758,7 @@ class Installer:
         return img
 
     def render_progress(self, width, height):
-        img = Image.new("RGB", (width, height), BG)
+        img = self.background(width, height)
         d = ImageDraw.Draw(img)
         pad = max(28, width // 40)
         top = self.header(d, width, height, pad, "installing")
@@ -670,13 +772,32 @@ class Installer:
 
         f_title = font(FONT_BOLD, max(22, height // 30))
         f_line = font(FONT_MONO, max(11, height // 62))
+        f_step = font(FONT_BOLD, max(15, height // 44))
         d.text((pad, top), title, font=f_title, fill=colour)
 
-        y = top + f_title.size + 22
-        room = max(6, (height - y - pad - 60) // (f_line.size + 4))
-        for line in self.progress[-room:]:
-            d.text((pad, y), line[:160], font=f_line, fill=BODY)
-            y += f_line.size + 4
+        # one big bar, nothing else: the step name under it is all the detail
+        bar_h = max(28, height // 16)
+        bar_y = (height - bar_h) // 2
+        d.rounded_rectangle([pad, bar_y, width - pad, bar_y + bar_h],
+                            radius=bar_h // 2, fill=RAISED, outline=LINE, width=2)
+        frac = min(1.0, self.step_no / max(1, self.step_total))
+        if frac > 0:
+            end = pad + int((width - 2 * pad) * frac)
+            # the site's --glow: 0 8px 28px rgba(163,240,0,.22)
+            for spread, alpha in ((10, 26), (6, 40), (3, 60)):
+                halo = Image.new("RGB", (width, height), BG)
+                hd = ImageDraw.Draw(halo)
+                hd.rounded_rectangle([pad - spread, bar_y - spread,
+                                      end + spread, bar_y + bar_h + spread],
+                                     radius=(bar_h + 2 * spread) // 2, fill=LIME)
+                halo = halo.filter(ImageFilter.GaussianBlur(spread))
+                img.paste(halo, (0, 0), Image.new("L", (width, height), alpha))
+            d.rounded_rectangle([pad, bar_y, end, bar_y + bar_h],
+                                radius=bar_h // 2, fill=LIME)
+        d.text((pad, bar_y + bar_h + 16), self.step_label, font=f_step, fill=BODY)
+        if self.failed and self.progress:
+            d.text((pad, bar_y + bar_h + 16 + f_step.size + 8),
+                   self.progress[-1][:150], font=f_line, fill=RED)
 
         f_hint = font(FONT_MONO, max(11, height // 64))
         if self.done:
@@ -691,8 +812,11 @@ class Installer:
     def handle(self, ev):
         kind = ev[0]
         if kind == "move":
-            self.mouse[0] = max(0, min(self.fb.width - 1, self.mouse[0] + ev[1]))
-            self.mouse[1] = max(0, min(self.fb.height - 1, self.mouse[1] + ev[2]))
+            speed = 2.2                            # the raw deltas feel sluggish
+            self.mouse[0] = max(0, min(self.fb.width - 1,
+                                       self.mouse[0] + int(ev[1] * speed)))
+            self.mouse[1] = max(0, min(self.fb.height - 1,
+                                       self.mouse[1] + int(ev[2] * speed)))
             return
         if kind == "abs":
             if ev[1] == ABS_X:
@@ -726,7 +850,11 @@ class Installer:
         elif code == KEY_UP:
             self.move(-1)
         elif code in (KEY_LEFT, KEY_RIGHT):
-            self.change(-1 if code == KEY_LEFT else 1)
+            f = self.focused_field()
+            if f and f.kind == "text":
+                f.left() if code == KEY_LEFT else f.right()
+            else:
+                self.change(-1 if code == KEY_LEFT else 1)
         elif code == KEY_BACKSPACE:
             f = self.focused_field()
             if f:
@@ -734,7 +862,7 @@ class Installer:
         elif code == KEY_DELETE:
             f = self.focused_field()
             if f:
-                f.clear()
+                f.delete()
         elif code == KEY_ENTER:
             self.activate()
         elif code == KEY_ESC:
@@ -794,7 +922,17 @@ class Installer:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
             for line in proc.stdout:
-                self.progress.append(line.rstrip())
+                line = line.rstrip()
+                if line.startswith("##PROGRESS "):
+                    try:
+                        _, no, total, label = line.split(" ", 3)
+                        self.step_no = int(no)
+                        self.step_total = max(1, int(total))
+                        self.step_label = label
+                    except ValueError:
+                        pass
+                    continue
+                self.progress.append(line)
                 if len(self.progress) > 400:
                     del self.progress[:200]
             self.failed = proc.wait() != 0
@@ -831,6 +969,8 @@ def main(argv):
             "kubeos-install: installing GRUB for BIOS and UEFI",
             "kubeos-install: install finished",
         ]
+        app.step_no, app.step_total = 5, 8
+        app.step_label = "Copying the system (this is the long step)"
         app.done = True
         app.render_progress(1280, 800).save(os.path.join(out, "page-progress.png"))
         print("rendered %d pages into %s" % (len(app.screens), out))
