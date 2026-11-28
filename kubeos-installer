@@ -327,6 +327,27 @@ class Screen:
 
 
 # --------------------------------------------------------------- the app ----
+def gradient_bar(width, height, radius, top_colour, bottom_colour, mid_colour=None):
+    """A rounded bar with a vertical gradient, so it reads as a solid object
+    instead of a flat rectangle. With mid_colour it is a three-stop ramp: light at
+    the top, the accent in the middle, dark at the bottom."""
+    width, height = max(1, width), max(1, height)
+    mid = mid_colour or top_colour
+    strip = Image.new("RGB", (1, height))
+    for y in range(height):
+        f = y / max(1, height - 1)
+        if f < 0.5:
+            a, b, g = top_colour, mid, f / 0.5
+        else:
+            a, b, g = mid, bottom_colour, (f - 0.5) / 0.5
+        strip.putpixel((0, y), tuple(int(a[i] + (b[i] - a[i]) * g) for i in range(3)))
+    grad = strip.resize((width, height))
+    mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, width - 1, height - 1],
+                                           radius=radius, fill=255)
+    return grad, mask
+
+
 def site_background(width, height):
     """The kubeos.in background: a lime glow at the top centre and the faint grid
     the site masks into it. Built once and reused, because the blur is slow."""
@@ -379,6 +400,7 @@ class Installer:
         self.step_total = 8
         self.step_label = "Starting"
         self._bg = None
+        self._mark = None
 
     # -- data the screens offer ------------------------------------------------
     @staticmethod
@@ -600,20 +622,27 @@ class Installer:
 
     # -- drawing ---------------------------------------------------------------
     def header(self, d, width, height, pad, counter=""):
-        f_mark = font(FONT_BOLD, max(26, height // 26))
-        gap = max(2, width // 400)
-        mark_w = sum(d.textlength(ch, font=f_mark) for ch in "KUBEOS") + gap * 5
-        x = (width - mark_w) / 2
-        for ch in "KUBEOS":
-            d.text((x, pad - 6), ch, font=f_mark, fill=LIME)
-            x += d.textlength(ch, font=f_mark) + gap
+        # the site's own wordmark, so the lime gradient and glow are exactly its
+        mark = self.wordmark(max(220, width // 5))
+        if mark is not None:
+            d._image.paste(mark, ((width - mark.width) // 2, pad - 8), mark)
+            mark_h = mark.height
+        else:
+            f_mark = font(FONT_BOLD, max(26, height // 26))
+            gap = max(2, width // 400)
+            mark_w = sum(d.textlength(ch, font=f_mark) for ch in "KUBEOS") + gap * 5
+            x = (width - mark_w) / 2
+            for ch in "KUBEOS":
+                d.text((x, pad - 6), ch, font=f_mark, fill=LIME_GLOW)
+                x += d.textlength(ch, font=f_mark) + gap
+            mark_h = f_mark.size
         f_small = font(FONT_MONO, max(12, height // 60))
         if counter:
             d.text((width - pad - d.textlength(counter, font=f_small), pad),
                    counter, font=f_small, fill=DIM)
-        d.line([(pad, pad + f_mark.size + 10), (width - pad, pad + f_mark.size + 10)],
+        d.line([(pad, pad + mark_h + 10), (width - pad, pad + mark_h + 10)],
                fill=LINE, width=1)
-        return pad + f_mark.size + 34
+        return pad + mark_h + 34
 
     def draw_cursor(self, d):
         x, y = self.mouse
@@ -622,6 +651,17 @@ class Installer:
                (13, 12)]
         d.polygon([(x + px * s, y + py * s) for px, py in pts],
                   fill=TEXT, outline=BG)
+
+    def wordmark(self, target_w):
+        if self._mark is None:
+            try:
+                img = Image.open("/usr/share/kubeos/installer/wordmark.png").convert("RGBA")
+                ratio = target_w / img.width
+                self._mark = img.resize((target_w, max(1, int(img.height * ratio))),
+                                        Image.LANCZOS)
+            except OSError:
+                self._mark = False
+        return self._mark or None
 
     def background(self, width, height):
         if self._bg is None or self._bg.size != (width, height):
@@ -709,11 +749,19 @@ class Installer:
             bw = max(110, int(d.textlength(b.label, font=f_btn)) + 44)
             rect = [bx - bw, by, bx, by + bh]
             focused = (len(s.fields) + i) == self.focus
-            fill = LIME if b.primary else RAISED
-            fg = BG if b.primary else TEXT
-            d.rounded_rectangle(rect, radius=8, fill=fill,
-                                outline=LIME_BRIGHT if focused else LINE,
-                                width=2 if focused else 1)
+            if b.primary:
+                grad, mask = gradient_bar(rect[2] - rect[0], rect[3] - rect[1], 8,
+                                          LIME_SOFT, LIME_DEEP, LIME)
+                img.paste(grad, (rect[0], rect[1]), mask)
+                d.rounded_rectangle(rect, radius=8,
+                                    outline=LIME_BRIGHT if focused else LIME_DEEP,
+                                    width=2 if focused else 1)
+                fg = BG
+            else:
+                d.rounded_rectangle(rect, radius=8, fill=RAISED,
+                                    outline=LIME_BRIGHT if focused else LINE,
+                                    width=2 if focused else 1)
+                fg = TEXT
             d.text((rect[0] + (bw - d.textlength(b.label, font=f_btn)) / 2,
                     by + (bh - f_btn.size) // 2), b.label, font=f_btn, fill=fg)
             self.hit.append((rect, "button", b.action))
@@ -792,8 +840,13 @@ class Installer:
                                      radius=(bar_h + 2 * spread) // 2, fill=LIME)
                 halo = halo.filter(ImageFilter.GaussianBlur(spread))
                 img.paste(halo, (0, 0), Image.new("L", (width, height), alpha))
-            d.rounded_rectangle([pad, bar_y, end, bar_y + bar_h],
-                                radius=bar_h // 2, fill=LIME)
+            bar_w = max(2, end - pad)
+            grad, mask = gradient_bar(bar_w, bar_h, bar_h // 2,
+                                      LIME_SOFT, LIME_DEEP, LIME)
+            img.paste(grad, (pad, bar_y), mask)
+            # a single bright line along the top edge is what makes it look raised
+            d.line([(pad + bar_h // 2, bar_y + 2), (end - bar_h // 2, bar_y + 2)],
+                   fill=LIME_SOFT, width=1)
         d.text((pad, bar_y + bar_h + 16), self.step_label, font=f_step, fill=BODY)
         pct = "%d%%" % int(frac * 100)
         d.text((width - pad - d.textlength(pct, font=f_step), bar_y + bar_h + 16),
