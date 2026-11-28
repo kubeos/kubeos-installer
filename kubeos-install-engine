@@ -16,6 +16,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,8 @@ class Engine:
         self.dry = dry_run
         self.squash_override = squashfs
         self.log_lines = []
+        self.step_no = 0
+        self.step_total = 8
 
     # -- plumbing --------------------------------------------------------------
     def log(self, msg):
@@ -53,15 +56,33 @@ class Engine:
         except OSError:
             pass
 
+    def progress(self, label):
+        """One line the UI turns into a progress bar; not part of the log."""
+        self.step_no += 1
+        print("##PROGRESS %d %d %s" % (self.step_no, self.step_total, label),
+              flush=True)
+
+    @staticmethod
+    def clean(text):
+        """Drop the progress bars tools like unsquashfs draw with carriage returns."""
+        out = []
+        for line in text.replace("\r", "\n").split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            if re.fullmatch(r"[\[\]=<>\-\\|/ .0-9%]+", line):
+                continue
+            out.append(line)
+        return out
+
     def run(self, cmd, check=True):
         self.log("$ " + " ".join(cmd))
         if self.dry:
             return 0
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True)
-        if proc.stdout.strip():
-            for line in proc.stdout.strip().splitlines():
-                self.log("  " + line)
+        for line in self.clean(proc.stdout):
+            self.log("  " + line)
         if check and proc.returncode != 0:
             raise RuntimeError("%s failed (exit %d)" % (cmd[0], proc.returncode))
         return proc.returncode
@@ -106,6 +127,7 @@ class Engine:
 
     # -- steps -----------------------------------------------------------------
     def partition(self):
+        self.progress("Partitioning the disk...")
         self.log("partitioning %s (GPT: bios_grub, EFI, LVM)" % self.target)
         self.run(["sgdisk", "--zap-all", self.target])
         self.run(["sgdisk", "-n", "1:0:+%dM" % BOOT_MB, "-t", "1:ef02",
@@ -118,6 +140,7 @@ class Engine:
         time.sleep(1)
 
     def lvm(self):
+        self.progress("Creating the volume group...")
         swap_gib = int(self.a.get("Swap", "4") or 4)
         root_gib = int(self.a.get("Root", "32") or 32)
         pv = self.target + "3"
@@ -129,6 +152,7 @@ class Engine:
         self.run(["lvcreate", "-y", "-L", "%dG" % root_gib, "-n", "lv-root", VG])
 
     def filesystems(self):
+        self.progress("Formatting the filesystems...")
         self.log("filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition")
         self.run(["mkfs.ext4", "-q", "-F", "-L", "kubeos-root",
                   "/dev/%s/lv-root" % VG])
@@ -137,6 +161,7 @@ class Engine:
         self.run(["mkfs.vfat", "-F", "32", "-n", "KUBEOS-EFI", self.target + "2"])
 
     def mount_target(self):
+        self.progress("Mounting the target...")
         self.log("mounting the new system under /target")
         os.makedirs("/target", exist_ok=True)
         self.run(["mount", "/dev/%s/lv-root" % VG, "/target"])
@@ -144,6 +169,7 @@ class Engine:
         self.run(["mount", self.target + "2", "/target/boot/efi"])
 
     def copy_root(self):
+        self.progress("Copying data to disk...")
         squash = self.squashfs()
         self.log("copying the live root onto the disk (this is the long step)")
         self.run(["unsquashfs", "-f", "-d", "/target", squash])
@@ -154,6 +180,7 @@ class Engine:
             self.run(["mount", "--bind", "/" + path, "/target/" + path], check=False)
 
     def configure(self):
+        self.progress("Configuring the system...")
         self.log("writing hostname, hosts, fstab, network and account")
         hostname = self.a.get("Hostname", "kubeos") or "kubeos"
         self.write_file("/target/etc/hostname", hostname + "\n")
@@ -236,6 +263,7 @@ class Engine:
         return out or "unknown"
 
     def bootloader(self):
+        self.progress("Installing the boot loader...")
         self.log("installing GRUB for BIOS and UEFI")
         bios = self.run(["chroot", "/target", "grub-install", "--target=i386-pc",
                          "--boot-directory=/boot", self.target], check=False)
@@ -271,6 +299,7 @@ class Engine:
         self.configure()
         self.bootloader()
         self.unmount()
+        self.progress("Finishing...")
         self.log("install finished")
 
 

@@ -768,7 +768,7 @@ class Installer:
         elif self.failed:
             title, colour = "Install failed", RED
         else:
-            title, colour = "Install finished", LIME
+            title, colour = "Installation complete", LIME
 
         f_title = font(FONT_BOLD, max(22, height // 30))
         f_line = font(FONT_MONO, max(11, height // 62))
@@ -795,6 +795,9 @@ class Installer:
             d.rounded_rectangle([pad, bar_y, end, bar_y + bar_h],
                                 radius=bar_h // 2, fill=LIME)
         d.text((pad, bar_y + bar_h + 16), self.step_label, font=f_step, fill=BODY)
+        pct = "%d%%" % int(frac * 100)
+        d.text((width - pad - d.textlength(pct, font=f_step), bar_y + bar_h + 16),
+               pct, font=f_step, fill=LIME)
         if self.failed and self.progress:
             d.text((pad, bar_y + bar_h + 16 + f_step.size + 8),
                    self.progress[-1][:150], font=f_line, fill=RED)
@@ -970,9 +973,13 @@ def main(argv):
             "kubeos-install: install finished",
         ]
         app.step_no, app.step_total = 5, 8
-        app.step_label = "Copying the system (this is the long step)"
-        app.done = True
+        app.step_label = "Copying data to disk..."
+        app.done = False
         app.render_progress(1280, 800).save(os.path.join(out, "page-progress.png"))
+        app.done = True
+        app.step_no = 8
+        app.step_label = "Finishing..."
+        app.render_progress(1280, 800).save(os.path.join(out, "page-done.png"))
         print("rendered %d pages into %s" % (len(app.screens), out))
         return 0
 
