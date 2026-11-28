@@ -7,8 +7,8 @@
 #        KubeOS wants the whole network setup on one page and the whole disk
 #        layout on another, in the KubeOS palette, so this draws its own UI on
 #        the framebuffer: no X, no Wayland, no browser, no GTK.
-# SAFE   Phase 1 collects answers only. It writes /run/kubeos-installer/answers.json
-#        and touches no disk. The install engine is a separate step.
+# SAFE   It writes /run/kubeos-installer/answers.json and, on the review page,
+#        runs kubeos-install-engine. Nothing else touches a disk.
 #
 # Colours are the exact values from kubeos.in (assets/style.css :root) and the
 # dashboard theme, so the installer matches the rest of the product.
@@ -41,6 +41,7 @@ BODY = (232, 242, 220)
 MUTED = (138, 154, 126)
 DIM = (110, 125, 100)
 LINE = (26, 40, 18)
+RED = (255, 120, 90)
 
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 FONT_SANS = os.path.join(FONT_DIR, "DejaVuSans.ttf")
@@ -58,6 +59,12 @@ def font(path, size):
 # ------------------------------------------------------------ framebuffer ----
 FBIOGET_VSCREENINFO = 0x4600
 FBIOGET_FSCREENINFO = 0x4602
+KDSETMODE = 0x4B3A
+KD_GRAPHICS = 0x1
+
+
+def ioctl_buf(fd, request, size):
+    return fcntl.ioctl(fd, request, b"\0" * size)
 
 
 class Framebuffer:
@@ -65,13 +72,11 @@ class Framebuffer:
 
     def __init__(self, path="/dev/fb0"):
         self.fd = os.open(path, os.O_RDWR)
-        var = fcntl_ioctl(self.fd, FBIOGET_VSCREENINFO, 160)
+        var = ioctl_buf(self.fd, FBIOGET_VSCREENINFO, 160)
         self.width, self.height = struct.unpack_from("II", var, 0)
         self.bpp = struct.unpack_from("I", var, 24)[0]
         self.red_off = struct.unpack_from("I", var, 32)[0]
-        self.green_off = struct.unpack_from("I", var, 44)[0]
-        self.blue_off = struct.unpack_from("I", var, 56)[0]
-        fix = fcntl_ioctl(self.fd, FBIOGET_FSCREENINFO, 128)
+        fix = ioctl_buf(self.fd, FBIOGET_FSCREENINFO, 128)
         self.line_length = struct.unpack_from("I", fix, 48)[0]
         self.smem_len = struct.unpack_from("I", fix, 24)[0]
         self.mm = mmap.mmap(self.fd, self.smem_len, mmap.MAP_SHARED,
@@ -81,7 +86,6 @@ class Framebuffer:
         if img.size != (self.width, self.height):
             img = img.resize((self.width, self.height))
         if self.bpp == 32:
-            # BGRX when red sits at bit 16 (the usual little-endian layout).
             raw = img.convert("RGB").tobytes("raw", "BGRX" if self.red_off == 16 else "RGBX")
             stride = self.width * 4
         elif self.bpp == 16:
@@ -96,14 +100,6 @@ class Framebuffer:
             for y in range(self.height):
                 self.mm.seek(y * self.line_length)
                 self.mm.write(raw[y * stride:(y + 1) * stride])
-
-
-def fcntl_ioctl(fd, request, size):
-    return fcntl.ioctl(fd, request, b"\0" * size)
-
-
-KDSETMODE = 0x4B3A
-KD_GRAPHICS = 0x1
 
 
 class Console:
@@ -139,6 +135,10 @@ KEY_LEFT = 105
 KEY_RIGHT = 106
 KEY_DOWN = 108
 KEY_DELETE = 111
+BTN_LEFT = 0x110
+REL_X, REL_Y = 0, 1
+ABS_X, ABS_Y = 0, 1
+EVIOCGABS = 0x80184540          # _IOR('E', 0x40 + axis, struct input_absinfo)
 
 LETTERS = {16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i",
            24: "o", 25: "p", 30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h",
@@ -153,36 +153,57 @@ PLAIN = {12: "-", 13: "=", 26: "[", 27: "]", 39: ";", 40: "'", 41: "`", 43: "\\"
 
 
 class Input:
-    """Keyboard events from every /dev/input/event* the machine exposes."""
+    """Keyboard and mouse, from every /dev/input/event* the machine exposes."""
 
     def __init__(self):
         self.fds = []
+        self.abs_range = {}
         for path in sorted(glob.glob("/dev/input/event*")):
             try:
-                self.fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             except OSError:
-                pass
+                continue
+            self.fds.append(fd)
+            for axis in (ABS_X, ABS_Y):
+                try:
+                    info = ioctl_buf(fd, EVIOCGABS + axis, 24)
+                    _, lo, hi = struct.unpack_from("iii", info, 0)
+                    if hi > lo:
+                        self.abs_range[(fd, axis)] = (lo, hi)
+                except OSError:
+                    pass
         self.shift = False
 
     def events(self):
+        """Returns a list of ("key", code) / ("move", dx, dy) / ("abs", x, y) /
+        ("click",) tuples."""
         out = []
         if not self.fds:
             return out
         ready, _, _ = select.select(self.fds, [], [], 0.05)
         for fd in ready:
             try:
-                data = os.read(fd, 24 * 64)
+                data = os.read(fd, 24 * 128)
             except OSError:
                 continue
             for off in range(0, len(data) - 23, 24):
                 _, _, etype, code, value = struct.unpack_from("llHHi", data, off)
-                if etype != 1:          # EV_KEY only
-                    continue
-                if code in (KEY_LEFTSHIFT, KEY_RIGHTSHIFT):
-                    self.shift = value != 0
-                    continue
-                if value == 1:          # press
-                    out.append(code)
+                if etype == 1:                       # EV_KEY
+                    if code in (KEY_LEFTSHIFT, KEY_RIGHTSHIFT):
+                        self.shift = value != 0
+                    elif code == BTN_LEFT:
+                        if value == 1:
+                            out.append(("click",))
+                    elif value == 1:
+                        out.append(("key", code))
+                elif etype == 2 and code in (REL_X, REL_Y):   # EV_REL
+                    out.append(("move", value, 0) if code == REL_X
+                               else ("move", 0, value))
+                elif etype == 3 and code in (ABS_X, ABS_Y):   # EV_ABS (tablet)
+                    rng = self.abs_range.get((fd, code))
+                    if rng:
+                        lo, hi = rng
+                        out.append(("abs", code, (value - lo) / max(1, hi - lo)))
         return out
 
     def char(self, code):
@@ -200,15 +221,15 @@ class Input:
 # ---------------------------------------------------------------- widgets ----
 class Field:
     def __init__(self, label, kind="text", value="", options=None, masked=False,
-                 hint="", width=0):
+                 hint=""):
         self.label = label
-        self.kind = kind            # "text" | "select" | "action"
+        self.kind = kind            # "text" | "select"
         self.value = value
         self.options = options or []
         self.index = 0
         self.masked = masked
         self.hint = hint
-        self.width = width
+        self.sel_all = False        # text: the whole value is selected
 
     def shown(self):
         if self.kind == "select":
@@ -220,12 +241,48 @@ class Field:
     def answer(self):
         return self.shown()
 
+    def focus(self):
+        """Called when the field gains focus: a text field starts fully selected,
+        so typing replaces the default instead of appending to it."""
+        self.sel_all = self.kind == "text"
+
+    def type_char(self, ch):
+        if self.kind != "text":
+            return
+        if self.sel_all:
+            self.value = ch
+            self.sel_all = False
+        else:
+            self.value += ch
+
+    def backspace(self):
+        if self.kind != "text":
+            return
+        if self.sel_all:
+            self.value = ""
+            self.sel_all = False
+        else:
+            self.value = self.value[:-1]
+
+    def clear(self):
+        if self.kind == "text":
+            self.value = ""
+            self.sel_all = False
+
+
+class Button:
+    def __init__(self, label, action, primary=False):
+        self.label = label
+        self.action = action
+        self.primary = primary
+
 
 class Screen:
-    def __init__(self, title, subtitle, fields, note=""):
+    def __init__(self, title, subtitle, fields, buttons=None, note=""):
         self.title = title
         self.subtitle = subtitle
         self.fields = fields
+        self.buttons = buttons or []
         self.note = note
 
 
@@ -236,7 +293,10 @@ class Installer:
         self.demo = demo
         self.input = Input() if fb else None
         self.page = 0
-        self.focus = 0
+        self.focus = 0              # index into fields + buttons
+        self.dropdown = None        # {"field": i, "index": j}
+        self.mouse = [0, 0]
+        self.hit = []               # (rect, kind, payload) built while drawing
         self.screens = self.build_screens()
         self.message = ""
         self.installing = False
@@ -303,72 +363,108 @@ class Installer:
                    "Everything on this page is what the installed system will use.",
                    [Field("Language", "select", options=langs),
                     Field("Country", "select", options=countries),
-                    Field("Keyboard layout", "select", options=layouts)]),
+                    Field("Keyboard layout", "select", options=layouts)],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Network",
                    "Pick the adapter that carries the node address, then fill in the address.",
-                   [Field("Network adapter", "select", options=self.adapters(self.demo)),
+                   [Field("Network adapter", "select",
+                          options=self.adapters(self.demo)),
                     Field("Address / CIDR", "text", "192.168.1.50/24",
                           hint="the node's fixed address, with its prefix"),
                     Field("Gateway", "text", "192.168.1.1"),
                     Field("DNS server", "text", "1.1.1.1"),
-                    Field("Hostname", "text", "kubeos")]),
+                    Field("Hostname", "text", "kubeos")],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Account",
                    "KubeOS is a root-only appliance: one password, and an address for alerts.",
                    [Field("Root password", "text", masked=True),
                     Field("Repeat password", "text", masked=True),
                     Field("Email address", "text", "you@example.com",
-                          hint="used for system notifications")]),
+                          hint="used for system notifications")],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Disk layout",
                    "Pick the disk, then the sizes. Sizes are in GiB.",
                    [Field("Disk", "select", options=self.disks(self.demo)),
                     Field("Swap", "text", "4"),
                     Field("Root", "text", "32"),
                     Field("Minfree", "text", "8", hint="space kept unused on the disk"),
-                    Field("Data", "text", "rest", hint="pods and container images")]),
+                    Field("Data", "text", "rest", hint="pods and container images")],
+                   [Button("Back", "back"), Button("Next", "next", primary=True)]),
             Screen("Review",
                    "Check everything. Nothing has been written to disk yet.",
-                   []),
+                   [],
+                   [Button("Back", "back"), Button("Install", "install", primary=True)]),
         ]
 
     # -- navigation ------------------------------------------------------------
     def screen(self):
         return self.screens[self.page]
 
+    def items(self):
+        """Fields first, then buttons - the order Tab walks through."""
+        return list(self.screen().fields) + list(self.screen().buttons)
+
     def move(self, delta):
-        fields = self.screen().fields
-        if not fields:
-            return
-        self.focus = (self.focus + delta) % len(fields)
+        n = len(self.items())
+        if n:
+            self.focus = (self.focus + delta) % n
+            self.focus_changed()
+
+    def focus_changed(self):
+        items = self.items()
+        if 0 <= self.focus < len(items) and isinstance(items[self.focus], Field):
+            items[self.focus].focus()
+
+    def set_focus(self, index):
+        self.focus = index
+        self.focus_changed()
+
+    def focused_field(self):
+        items = self.items()
+        if 0 <= self.focus < len(items) and isinstance(items[self.focus], Field):
+            return items[self.focus]
+        return None
 
     def change(self, delta):
-        f = self.screen().fields[self.focus]
-        if f.kind == "select" and f.options:
+        f = self.focused_field()
+        if f and f.kind == "select" and f.options:
             f.index = (f.index + delta) % len(f.options)
 
-    def type_char(self, ch):
-        f = self.screen().fields[self.focus]
-        if f.kind == "text":
-            f.value += ch
+    def open_dropdown(self):
+        f = self.focused_field()
+        if f and f.kind == "select" and f.options:
+            rect = None
+            for r, kind, payload in self.hit:
+                if kind == "field" and payload == self.focus:
+                    rect = r
+            self.dropdown = {"field": self.focus, "index": f.index, "rect": rect}
 
-    def backspace(self):
-        f = self.screen().fields[self.focus]
-        if f.kind == "text":
-            f.value = f.value[:-1]
+    def close_dropdown(self, pick=False):
+        if not self.dropdown:
+            return
+        if pick:
+            items = self.items()
+            f = items[self.dropdown["field"]]
+            f.index = self.dropdown["index"]
+        self.dropdown = None
 
     def next_page(self):
+        err = self.validate()
+        if err:
+            self.message = err
+            return
         if self.page < len(self.screens) - 1:
             self.page += 1
-            self.focus = 0
+            self.set_focus(0)
             self.message = ""
 
     def prev_page(self):
         if self.page > 0:
             self.page -= 1
-            self.focus = 0
+            self.set_focus(0)
             self.message = ""
 
     def validate(self):
-        """Returns an error string, or "" when the page is complete."""
         s = self.screen()
         if s.title.startswith("Network"):
             ip = s.fields[1].value
@@ -395,9 +491,27 @@ class Installer:
                 data[f.label] = f.answer()
         return data
 
+    # -- actions ---------------------------------------------------------------
+    def activate(self):
+        items = self.items()
+        if not (0 <= self.focus < len(items)):
+            return
+        item = items[self.focus]
+        if isinstance(item, Button):
+            self.do(item.action)
+        elif item.kind == "select":
+            self.open_dropdown()
+
+    def do(self, action):
+        if action == "back":
+            self.prev_page()
+        elif action == "next":
+            self.next_page()
+        elif action == "install":
+            self.start_install()
+
     # -- drawing ---------------------------------------------------------------
     def header(self, d, width, height, pad, counter=""):
-        """The wordmark centred at the top, the rule under it, the page counter."""
         f_mark = font(FONT_BOLD, max(26, height // 26))
         gap = max(2, width // 400)
         mark_w = sum(d.textlength(ch, font=f_mark) for ch in "KUBEOS") + gap * 5
@@ -413,12 +527,20 @@ class Installer:
                fill=LINE, width=1)
         return pad + f_mark.size + 34
 
+    def draw_cursor(self, d):
+        x, y = self.mouse
+        d.polygon([(x, y), (x, y + 16), (x + 4, y + 12), (x + 7, y + 18),
+                   (x + 10, y + 16), (x + 7, y + 10), (x + 12, y + 10)],
+                  fill=TEXT, outline=BG)
+
     def render(self, width, height):
         img = Image.new("RGB", (width, height), BG)
         d = ImageDraw.Draw(img)
         pad = max(28, width // 40)
+        self.hit = []
         top = self.header(d, width, height, pad,
                           "%d / %d" % (self.page + 1, len(self.screens)))
+
         s = self.screen()
         f_title = font(FONT_BOLD, max(22, height // 30))
         f_body = font(FONT_SANS, max(14, height // 46))
@@ -427,28 +549,32 @@ class Installer:
 
         d.text((pad, top), s.title, font=f_title, fill=TEXT)
         d.text((pad, top + f_title.size + 8), s.subtitle, font=f_body, fill=MUTED)
-        y = top + f_title.size + f_body.size + 34
+        y = top + f_title.size + f_body.size + 30
 
         if s.fields:
-            row_h = max(52, height // 13)
+            row_h = max(50, height // 14)
             for i, f in enumerate(s.fields):
                 focused = i == self.focus
                 d.text((pad, y), f.label.upper(), font=f_label,
                        fill=LIME if focused else DIM)
-                box_y = y + f_label.size + 6
-                box_h = row_h - f_label.size - 12
+                box_y = y + f_label.size + 5
+                box_h = row_h - f_label.size - 11
                 rect = [pad, box_y, width - pad, box_y + box_h]
                 d.rounded_rectangle(rect, radius=8, fill=RAISED,
                                     outline=LIME if focused else LINE,
                                     width=2 if focused else 1)
+                self.hit.append((rect, "field", i))
                 text = f.shown()
                 if f.kind == "select":
-                    text = "‹  " + text + "  ›"
+                    text = text + "   ▾"
+                if f.kind == "text" and f.sel_all and focused:
+                    # show the selection, so it is obvious typing replaces it
+                    tw = d.textlength(text, font=f_value)
+                    d.rectangle([pad + 10, box_y + 6, pad + 16 + tw, box_y + box_h - 6],
+                                fill=LIME_DEEP)
                 d.text((pad + 14, box_y + (box_h - f_value.size) // 2), text,
                        font=f_value, fill=TEXT if text else DIM)
                 if f.hint and focused:
-                    # inside the box, right-aligned, and only when it does not
-                    # collide with the value the user is typing
                     hw = d.textlength(f.hint, font=f_label)
                     vw = d.textlength(text, font=f_value)
                     if vw + hw + 80 < (width - 2 * pad):
@@ -457,7 +583,6 @@ class Installer:
                                f.hint, font=f_label, fill=DIM)
                 y += row_h
         else:
-            # review page: every answer as a label/value row
             f_mono = font(FONT_MONO, max(12, height // 56))
             for s2 in self.screens[:-1]:
                 d.text((pad, y), s2.title.upper(), font=f_label, fill=LIME)
@@ -470,64 +595,186 @@ class Installer:
                         val = f.answer()
                     d.text((pad + max(220, width // 3), y), val, font=f_mono, fill=BODY)
                     y += f_mono.size + 6
-                y += 10
+                y += 8
 
-        # footer: hints, and the message line above them
+        # buttons, bottom right
+        f_btn = font(FONT_BOLD, max(13, height // 50))
+        bx = width - pad
+        by = height - pad - max(34, height // 22)
+        bh = max(34, height // 22)
+        for i in range(len(s.buttons) - 1, -1, -1):
+            b = s.buttons[i]
+            bw = max(110, int(d.textlength(b.label, font=f_btn)) + 44)
+            rect = [bx - bw, by, bx, by + bh]
+            focused = (len(s.fields) + i) == self.focus
+            fill = LIME if b.primary else RAISED
+            fg = BG if b.primary else TEXT
+            d.rounded_rectangle(rect, radius=8, fill=fill,
+                                outline=LIME_BRIGHT if focused else LINE,
+                                width=2 if focused else 1)
+            d.text((rect[0] + (bw - d.textlength(b.label, font=f_btn)) / 2,
+                    by + (bh - f_btn.size) // 2), b.label, font=f_btn, fill=fg)
+            self.hit.append((rect, "button", b.action))
+            bx -= bw + 12
+
+        # dropdown overlay, drawn last so it covers the fields
+        if self.dropdown:
+            f = s.fields[self.dropdown["field"]]
+            f_dd = font(FONT_SANS, max(14, height // 44))
+            item_h = f_dd.size + 16
+            visible = min(len(f.options), max(4, (height - 3 * pad) // item_h))
+            start = max(0, min(self.dropdown["index"] - visible // 2,
+                               len(f.options) - visible))
+            dh = visible * item_h + 8
+            anchor = self.dropdown.get("rect")
+            if anchor:
+                dy = anchor[3] + 4
+                if dy + dh > height - pad - 40:
+                    dy = max(pad + 40, anchor[1] - dh - 4)
+            else:
+                dy = top + 90
+            rect = [pad, dy, width - pad, dy + dh]
+            d.rounded_rectangle(rect, radius=10, fill=PANEL, outline=LIME, width=2)
+            for n in range(visible):
+                idx = start + n
+                iy = dy + 4 + n * item_h
+                if idx == self.dropdown["index"]:
+                    d.rectangle([pad + 4, iy, width - pad - 4, iy + item_h - 2],
+                                fill=LIME_DEEP)
+                d.text((pad + 16, iy + 8), f.options[idx], font=f_dd, fill=TEXT)
+                self.hit.append(([pad + 4, iy, width - pad - 4, iy + item_h - 2],
+                                 "option", idx))
+
+        # footer
         f_hint = font(FONT_MONO, max(11, height // 64))
         if self.message:
-            d.text((pad, height - pad - f_hint.size * 3 - 10), self.message,
-                   font=f_hint, fill=LIME_BRIGHT)
-        hints = "Tab / arrows: move     Enter: next     Esc: back"
-        if self.page == len(self.screens) - 1:
-            hints = "Enter: install     Esc: back"
+            d.text((pad, height - pad - f_hint.size * 2 - 8), self.message,
+                   font=f_hint, fill=RED)
+        hints = "Tab / arrows: move     Enter: open or continue     Esc: back"
         d.text((pad, height - pad - f_hint.size), hints, font=f_hint, fill=DIM)
+        self.draw_cursor(d)
+        return img
+
+    def render_progress(self, width, height):
+        img = Image.new("RGB", (width, height), BG)
+        d = ImageDraw.Draw(img)
+        pad = max(28, width // 40)
+        top = self.header(d, width, height, pad, "installing")
+
+        if not self.done:
+            title, colour = "Installing KubeOS", LIME
+        elif self.failed:
+            title, colour = "Install failed", RED
+        else:
+            title, colour = "Install finished", LIME
+
+        f_title = font(FONT_BOLD, max(22, height // 30))
+        f_line = font(FONT_MONO, max(11, height // 62))
+        d.text((pad, top), title, font=f_title, fill=colour)
+
+        y = top + f_title.size + 22
+        room = max(6, (height - y - pad - 60) // (f_line.size + 4))
+        for line in self.progress[-room:]:
+            d.text((pad, y), line[:160], font=f_line, fill=BODY)
+            y += f_line.size + 4
+
+        f_hint = font(FONT_MONO, max(11, height // 64))
+        if self.done:
+            hint = ("Enter: reboot into the new system" if not self.failed
+                    else "the log is in /run/kubeos-installer/install.log")
+            d.text((pad, height - pad - f_hint.size), hint, font=f_hint,
+                   fill=LIME_BRIGHT if not self.failed else MUTED)
+        self.draw_cursor(d)
         return img
 
     # -- the loop --------------------------------------------------------------
+    def handle(self, ev):
+        kind = ev[0]
+        if kind == "move":
+            self.mouse[0] = max(0, min(self.fb.width - 1, self.mouse[0] + ev[1]))
+            self.mouse[1] = max(0, min(self.fb.height - 1, self.mouse[1] + ev[2]))
+            return
+        if kind == "abs":
+            if ev[1] == ABS_X:
+                self.mouse[0] = int(ev[2] * (self.fb.width - 1))
+            else:
+                self.mouse[1] = int(ev[2] * (self.fb.height - 1))
+            return
+        if kind == "click":
+            self.click()
+            return
+        code = ev[1]
+        if self.dropdown:
+            if code == KEY_DOWN:
+                self.dropdown["index"] = min(len(self.screen().fields[self.dropdown["field"]].options) - 1,
+                                             self.dropdown["index"] + 1)
+            elif code == KEY_UP:
+                self.dropdown["index"] = max(0, self.dropdown["index"] - 1)
+            elif code == KEY_ENTER:
+                self.close_dropdown(pick=True)
+            elif code == KEY_ESC:
+                self.close_dropdown(pick=False)
+            return
+        if code == KEY_TAB:
+            self.move(1)
+        elif code == KEY_DOWN:
+            f = self.focused_field()
+            if f and f.kind == "select":
+                self.open_dropdown()
+            else:
+                self.move(1)
+        elif code == KEY_UP:
+            self.move(-1)
+        elif code in (KEY_LEFT, KEY_RIGHT):
+            self.change(-1 if code == KEY_LEFT else 1)
+        elif code == KEY_BACKSPACE:
+            f = self.focused_field()
+            if f:
+                f.backspace()
+        elif code == KEY_DELETE:
+            f = self.focused_field()
+            if f:
+                f.clear()
+        elif code == KEY_ENTER:
+            self.activate()
+        elif code == KEY_ESC:
+            self.prev_page()
+        else:
+            ch = self.input.char(code)
+            f = self.focused_field()
+            if ch and f:
+                f.type_char(ch)
+
+    def click(self):
+        x, y = self.mouse
+        for rect, kind, payload in reversed(self.hit):
+            if rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]:
+                if kind == "option":
+                    self.dropdown["index"] = payload
+                    self.close_dropdown(pick=True)
+                elif kind == "button":
+                    self.do(payload)
+                elif kind == "field":
+                    self.set_focus(payload)
+                    f = self.screen().fields[payload]
+                    if f.kind == "select":
+                        self.dropdown = {"field": payload, "index": f.index}
+                return
+
     def run(self):
         while True:
             if self.installing:
                 self.fb.blit(self.render_progress(self.fb.width, self.fb.height))
-                events = self.input.events()
-                if self.done and KEY_ENTER in events:
-                    subprocess.run(["reboot"])
+                for ev in self.input.events():
+                    if self.done and ev[0] == "key" and ev[1] == KEY_ENTER:
+                        subprocess.run(["reboot"])
                 continue
-            img = self.render(self.fb.width, self.fb.height)
-            self.fb.blit(img)
-            for code in self.input.events():
-                if code == KEY_TAB:
-                    self.move(1)
-                elif code == KEY_DOWN:
-                    if self.screen().fields and self.screen().fields[self.focus].kind == "select":
-                        self.change(1)
-                    else:
-                        self.move(1)
-                elif code == KEY_UP:
-                    if self.screen().fields and self.screen().fields[self.focus].kind == "select":
-                        self.change(-1)
-                    else:
-                        self.move(-1)
-                elif code in (KEY_LEFT, KEY_RIGHT):
-                    self.change(-1 if code == KEY_LEFT else 1)
-                elif code == KEY_BACKSPACE:
-                    self.backspace()
-                elif code == KEY_ENTER:
-                    if self.page == len(self.screens) - 1:
-                        self.start_install()
-                    err = self.validate()
-                    if err:
-                        self.message = err
-                    else:
-                        self.next_page()
-                elif code == KEY_ESC:
-                    self.prev_page()
-                else:
-                    ch = self.input.char(code)
-                    if ch:
-                        self.type_char(ch)
+            self.fb.blit(self.render(self.fb.width, self.fb.height))
+            for ev in self.input.events():
+                self.handle(ev)
 
+    # -- the install -----------------------------------------------------------
     def start_install(self):
-        """Hand the answers to the engine and follow its output."""
         out = "/run/kubeos-installer"
         os.makedirs(out, exist_ok=True)
         answers_path = os.path.join(out, "answers.json")
@@ -556,49 +803,23 @@ class Installer:
             self.failed = True
         self.done = True
 
-    def render_progress(self, width, height):
-        img = Image.new("RGB", (width, height), BG)
-        d = ImageDraw.Draw(img)
-        pad = max(28, width // 40)
-        top = self.header(d, width, height, pad, "installing")
-
-        if not self.done:
-            title, colour = "Installing KubeOS", LIME
-        elif self.failed:
-            title, colour = "Install failed", (255, 120, 90)
-        else:
-            title, colour = "Install finished", LIME
-
-        f_title = font(FONT_BOLD, max(22, height // 30))
-        f_line = font(FONT_MONO, max(11, height // 62))
-        d.text((pad, top), title, font=f_title, fill=colour)
-
-        y = top + f_title.size + 22
-        room = max(6, (height - y - pad - 60) // (f_line.size + 4))
-        for line in self.progress[-room:]:
-            d.text((pad, y), line[:160], font=f_line, fill=BODY)
-            y += f_line.size + 4
-
-        f_hint = font(FONT_MONO, max(11, height // 64))
-        if self.done:
-            hint = ("Enter: reboot into the new system" if not self.failed
-                    else "the log is in /run/kubeos-installer/install.log")
-            d.text((pad, height - pad - f_hint.size), hint, font=f_hint,
-                   fill=LIME_BRIGHT if not self.failed else MUTED)
-        return img
-
 
 def main(argv):
     if "--png" in argv:
-        # Development mode: render every page to PNG, no framebuffer needed.
         out = argv[argv.index("--png") + 1]
         os.makedirs(out, exist_ok=True)
         app = Installer(fb=None, demo=True)
         for i in range(len(app.screens)):
             app.page = i
-            app.focus = 1 if i == 1 else 0
+            app.set_focus(0)
             app.render(1280, 800).save(os.path.join(out, "page-%d.png" % (i + 1)))
-        # and a sample of the progress screen, so the design can be reviewed too
+        # a dropdown and the progress screen, so both can be reviewed
+        app.page = 1
+        app.set_focus(0)
+        app.render(1280, 800)          # first pass fills self.hit with the rects
+        app.open_dropdown()
+        app.render(1280, 800).save(os.path.join(out, "page-dropdown.png"))
+        app.dropdown = None
         app.installing = True
         app.progress = [
             "kubeos-install: target /dev/nvme0n1, live root /run/live/medium/live/filesystem.squashfs",
@@ -607,7 +828,6 @@ def main(argv):
             "kubeos-install: filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition",
             "kubeos-install: copying the live root onto the disk (this is the long step)",
             "kubeos-install: writing hostname, hosts, fstab, network and account",
-            "kubeos-install: network: enp1s0 static 192.168.1.50/24 via 192.168.1.1",
             "kubeos-install: installing GRUB for BIOS and UEFI",
             "kubeos-install: install finished",
         ]
