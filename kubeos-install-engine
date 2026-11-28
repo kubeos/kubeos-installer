@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# KubeOS install engine - writes the answers from the installer UI onto a disk.
+#
+# WHEN   Called by kubeos-installer after the review page, or by hand for testing:
+#            kubeos-install-engine --answers answers.json --target /dev/vdb
+# WHY    The installer UI collects answers; this is the part that touches the
+#        disk. It reproduces exactly the layout the old Debian-installer recipe
+#        produced (config/includes.installer/usr/lib/partman/init.d/06-kubeos-layout):
+#        GPT with a bios_grub area, an EFI partition and one LVM PV; VG kubeos-vg
+#        with lv-swap and lv-root; the rest of the VG left FREE on purpose, because
+#        kubeos-storage-init turns it into the kubeos-data thin pool at first boot.
+# SAFE   Refuses to run on the disk that carries / . Every command is logged to
+#        stdout and to /run/kubeos-installer/install.log. --dry-run prints the
+#        plan and changes nothing.
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+VG = "kubeos-vg"
+BOOT_MB = 1          # bios_grub area for GRUB's core image
+EFI_MB = 538         # same size Debian's own efi-boot-lvm-root recipe uses
+SQUASH_CANDIDATES = (
+    "/run/live/medium/live/filesystem.squashfs",
+    "/lib/live/mount/medium/live/filesystem.squashfs",
+    "/run/live/rootfs/filesystem.squashfs",
+)
+
+LOG_PATH = "/run/kubeos-installer/install.log"
+
+
+class Engine:
+    def __init__(self, answers, target, dry_run=False, squashfs=""):
+        self.a = answers
+        self.target = target
+        self.dry = dry_run
+        self.squash_override = squashfs
+        self.log_lines = []
+
+    # -- plumbing --------------------------------------------------------------
+    def log(self, msg):
+        line = "kubeos-install: %s" % msg
+        print(line, flush=True)
+        self.log_lines.append(line)
+        try:
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            with open(LOG_PATH, "a") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+    def run(self, cmd, check=True):
+        self.log("$ " + " ".join(cmd))
+        if self.dry:
+            return 0
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True)
+        if proc.stdout.strip():
+            for line in proc.stdout.strip().splitlines():
+                self.log("  " + line)
+        if check and proc.returncode != 0:
+            raise RuntimeError("%s failed (exit %d)" % (cmd[0], proc.returncode))
+        return proc.returncode
+
+    def write_file(self, path, content, mode=None):
+        self.log("write %s" % path)
+        if self.dry:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(content)
+        if mode is not None:
+            os.chmod(path, mode)
+
+    # -- checks ----------------------------------------------------------------
+    def check(self):
+        if not os.path.exists(self.target):
+            raise RuntimeError("target %s does not exist" % self.target)
+        root_src = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "/"],
+                                  capture_output=True, text=True).stdout.strip()
+        parent = subprocess.run(["lsblk", "-no", "PKNAME", root_src],
+                                capture_output=True, text=True).stdout.strip()
+        if parent and os.path.join("/dev", parent) == self.target:
+            raise RuntimeError("refusing to install onto %s: it carries the running "
+                               "system" % self.target)
+        for tool in ("sgdisk", "pvcreate", "vgcreate", "lvcreate", "mkfs.ext4",
+                     "mkfs.vfat", "mkswap", "unsquashfs", "grub-install"):
+            if not shutil.which(tool):
+                raise RuntimeError("missing tool: %s" % tool)
+        squash = self.squashfs()
+        if not squash:
+            raise RuntimeError("no filesystem.squashfs found (is this the live system?)")
+        self.log("target %s, live root %s" % (self.target, squash))
+
+    def squashfs(self):
+        if self.squash_override:
+            return self.squash_override
+        for path in SQUASH_CANDIDATES:
+            if os.path.exists(path):
+                return path
+        return ""
+
+    # -- steps -----------------------------------------------------------------
+    def partition(self):
+        self.log("partitioning %s (GPT: bios_grub, EFI, LVM)" % self.target)
+        self.run(["sgdisk", "--zap-all", self.target])
+        self.run(["sgdisk", "-n", "1:0:+%dM" % BOOT_MB, "-t", "1:ef02",
+                  "-c", "1:KubeOS bios boot", self.target])
+        self.run(["sgdisk", "-n", "2:0:+%dM" % EFI_MB, "-t", "2:ef00",
+                  "-c", "2:KubeOS EFI", self.target])
+        self.run(["sgdisk", "-n", "3:0:0", "-t", "3:8e00",
+                  "-c", "3:KubeOS LVM", self.target])
+        self.run(["partprobe", self.target], check=False)
+        time.sleep(1)
+
+    def lvm(self):
+        swap_gib = int(self.a.get("Swap", "4") or 4)
+        root_gib = int(self.a.get("Root", "32") or 32)
+        pv = self.target + "3"
+        self.log("LVM: %s -> %s, lv-swap %dG, lv-root %dG" % (pv, VG, swap_gib, root_gib))
+        self.run(["pvcreate", "-y", "-ff", pv])
+        self.run(["vgcreate", VG, pv])
+        if swap_gib > 0:
+            self.run(["lvcreate", "-y", "-L", "%dG" % swap_gib, "-n", "lv-swap", VG])
+        self.run(["lvcreate", "-y", "-L", "%dG" % root_gib, "-n", "lv-root", VG])
+
+    def filesystems(self):
+        self.log("filesystems: ext4 on lv-root, swap on lv-swap, vfat on the EFI partition")
+        self.run(["mkfs.ext4", "-q", "-F", "-L", "kubeos-root",
+                  "/dev/%s/lv-root" % VG])
+        if int(self.a.get("Swap", "4") or 0) > 0:
+            self.run(["mkswap", "-L", "kubeos-swap", "/dev/%s/lv-swap" % VG])
+        self.run(["mkfs.vfat", "-F", "32", "-n", "KUBEOS-EFI", self.target + "2"])
+
+    def mount_target(self):
+        self.log("mounting the new system under /target")
+        os.makedirs("/target", exist_ok=True)
+        self.run(["mount", "/dev/%s/lv-root" % VG, "/target"])
+        os.makedirs("/target/boot/efi", exist_ok=True)
+        self.run(["mount", self.target + "2", "/target/boot/efi"])
+
+    def copy_root(self):
+        squash = self.squashfs()
+        self.log("copying the live root onto the disk (this is the long step)")
+        self.run(["unsquashfs", "-f", "-d", "/target", squash])
+
+    def bind_mounts(self):
+        for path in ("dev", "proc", "sys", "run"):
+            os.makedirs("/target/" + path, exist_ok=True)
+            self.run(["mount", "--bind", "/" + path, "/target/" + path], check=False)
+
+    def configure(self):
+        self.log("writing hostname, hosts, fstab, network and account")
+        hostname = self.a.get("Hostname", "kubeos") or "kubeos"
+        self.write_file("/target/etc/hostname", hostname + "\n")
+        self.write_file("/target/etc/hosts",
+                        "127.0.0.1\tlocalhost\n"
+                        "127.0.1.1\t%s\n"
+                        "::1\t\tlocalhost ip6-localhost ip6-loopback\n" % hostname)
+
+        # fstab: root, EFI, swap (the data pool is created at first boot)
+        root_uuid = self.uuid("/dev/%s/lv-root" % VG)
+        efi_uuid = self.uuid(self.target + "2")
+        lines = ["# /etc/fstab - written by the KubeOS installer",
+                 "UUID=%s\t/\text4\terrors=remount-ro\t0\t1" % root_uuid,
+                 "UUID=%s\t/boot/efi\tvfat\tumask=0077\t0\t1" % efi_uuid]
+        if int(self.a.get("Swap", "4") or 0) > 0:
+            lines.append("UUID=%s\tnone\tswap\tsw\t0\t0"
+                         % self.uuid("/dev/%s/lv-swap" % VG))
+        self.write_file("/target/etc/fstab", "\n".join(lines) + "\n")
+
+        self.write_network(hostname)
+        self.write_account()
+        self.write_email()
+
+        # a fresh machine identity, so every install is not the same host
+        if not self.dry:
+            for path in ("/target/etc/machine-id", "/target/var/lib/dbus/machine-id",
+                         "/target/var/lib/kubeos/initialized"):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def write_network(self, hostname):
+        adapter = self.a.get("Network adapter", "")
+        name = adapter.split()[0] if adapter else "enp1s0"
+        cidr = self.a.get("Address / CIDR", "")
+        gateway = self.a.get("Gateway", "")
+        dns = self.a.get("DNS server", "")
+        if not cidr:
+            return
+        conf = ("[connection]\n"
+                "id=kubeos\n"
+                "type=ethernet\n"
+                "interface-name=%s\n"
+                "autoconnect=true\n"
+                "\n[ipv4]\n"
+                "method=manual\n"
+                "address1=%s,%s\n"
+                "dns=%s;\n"
+                "may-fail=false\n"
+                "\n[ipv6]\n"
+                "method=ignore\n" % (name, cidr, gateway, dns))
+        self.write_file("/target/etc/NetworkManager/system-connections/kubeos.nmconnection",
+                        conf, mode=0o600)
+        self.log("network: %s static %s via %s" % (name, cidr, gateway))
+
+    def write_account(self):
+        password = self.a.get("Root password", "")
+        if not password:
+            return
+        if self.dry:
+            self.log("set the root password")
+            return
+        proc = subprocess.run(["chroot", "/target", "chpasswd"], input="root:%s\n" % password,
+                              text=True, capture_output=True)
+        if proc.returncode != 0:
+            self.log("  chpasswd failed: %s" % proc.stderr.strip())
+
+    def write_email(self):
+        email = self.a.get("Email address", "")
+        if not email:
+            return
+        self.write_file("/target/etc/kubeos/install.conf",
+                        "# written by the KubeOS installer\nEMAIL=%s\n" % email)
+
+    @staticmethod
+    def uuid(device):
+        out = subprocess.run(["blkid", "-s", "UUID", "-o", "value", device],
+                             capture_output=True, text=True).stdout.strip()
+        return out or "unknown"
+
+    def bootloader(self):
+        self.log("installing GRUB for BIOS and UEFI")
+        bios = self.run(["chroot", "/target", "grub-install", "--target=i386-pc",
+                         "--boot-directory=/boot", self.target], check=False)
+        efi = self.run(["chroot", "/target", "grub-install", "--target=x86_64-efi",
+                        "--efi-directory=/boot/efi", "--boot-directory=/boot",
+                        "--removable"], check=False)
+        if bios != 0 and efi != 0:
+            raise RuntimeError("GRUB could not be installed for BIOS or UEFI")
+        if bios != 0:
+            self.log("  note: BIOS install failed, this disk boots UEFI only")
+        if efi != 0:
+            self.log("  note: UEFI install failed, this disk boots BIOS only")
+        # update-grub is a wrapper around grub-mkconfig; use whichever exists, and
+        # fail loudly if neither does - a system without grub.cfg does not boot.
+        if self.run(["chroot", "/target", "update-grub"], check=False) != 0:
+            self.run(["chroot", "/target", "grub-mkconfig", "-o",
+                      "/boot/grub/grub.cfg"])
+
+    def unmount(self):
+        for path in ("run", "sys", "proc", "dev", "boot/efi", ""):
+            self.run(["umount", "-R", "/target/" + path] if path else ["umount", "/target"],
+                     check=False)
+
+    # -- the whole thing -------------------------------------------------------
+    def install(self):
+        self.check()
+        self.partition()
+        self.lvm()
+        self.filesystems()
+        self.mount_target()
+        self.copy_root()
+        self.bind_mounts()
+        self.configure()
+        self.bootloader()
+        self.unmount()
+        self.log("install finished")
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="KubeOS install engine")
+    ap.add_argument("--answers", required=True, help="answers.json from the installer UI")
+    ap.add_argument("--target", required=True, help="disk to install onto, e.g. /dev/vdb")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
+    ap.add_argument("--squashfs", default="", help="override the live squashfs (testing)")
+    args = ap.parse_args(argv)
+
+    with open(args.answers) as fh:
+        answers = json.load(fh)
+
+    engine = Engine(answers, args.target, dry_run=args.dry_run,
+                    squashfs=args.squashfs)
+    try:
+        engine.install()
+    except Exception as exc:                      # noqa: BLE001 - report, never traceback
+        engine.log("FAILED: %s" % exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
