@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+# KubeOS installer - the framebuffer UI.
+#
+# WHEN   Started on the live image when the "KubeOS Install" boot entry is chosen
+#        (kubeos.install=1 on the kernel command line; see kubeos-installer.service).
+# WHY    Debian's installer asks one question per screen and cannot show a form.
+#        KubeOS wants the whole network setup on one page and the whole disk
+#        layout on another, in the KubeOS palette, so this draws its own UI on
+#        the framebuffer: no X, no Wayland, no browser, no GTK.
+# SAFE   Phase 1 collects answers only. It writes /run/kubeos-installer/answers.json
+#        and touches no disk. The install engine is a separate step.
+#
+# Colours are the exact values from kubeos.in (assets/style.css :root) and the
+# dashboard theme, so the installer matches the rest of the product.
+
+import glob
+import json
+import mmap
+import os
+import select
+import struct
+import sys
+import time
+
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------- palette ----
+LIME = (163, 240, 0)
+LIME_GLOW = (150, 255, 40)
+LIME_BRIGHT = (196, 255, 46)
+LIME_SOFT = (219, 255, 122)
+LIME_DEEP = (99, 196, 0)
+BG = (5, 11, 5)
+PANEL = (11, 20, 11)
+RAISED = (15, 24, 15)
+TEXT = (244, 255, 232)
+BODY = (232, 242, 220)
+MUTED = (138, 154, 126)
+DIM = (110, 125, 100)
+LINE = (26, 40, 18)
+
+FONT_DIR = "/usr/share/fonts/truetype/dejavu"
+FONT_SANS = os.path.join(FONT_DIR, "DejaVuSans.ttf")
+FONT_BOLD = os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf")
+FONT_MONO = os.path.join(FONT_DIR, "DejaVuSansMono.ttf")
+
+
+def font(path, size):
+    try:
+        return ImageFont.truetype(path, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+# ------------------------------------------------------------ framebuffer ----
+FBIOGET_VSCREENINFO = 0x4600
+FBIOGET_FSCREENINFO = 0x4602
+
+
+class Framebuffer:
+    """The display: /dev/fb0, whatever resolution and depth the machine gives us."""
+
+    def __init__(self, path="/dev/fb0"):
+        self.fd = os.open(path, os.O_RDWR)
+        var = fcntl_ioctl(self.fd, FBIOGET_VSCREENINFO, 160)
+        self.width, self.height = struct.unpack_from("II", var, 0)
+        self.bpp = struct.unpack_from("I", var, 24)[0]
+        self.red_off = struct.unpack_from("I", var, 32)[0]
+        self.green_off = struct.unpack_from("I", var, 44)[0]
+        self.blue_off = struct.unpack_from("I", var, 56)[0]
+        fix = fcntl_ioctl(self.fd, FBIOGET_FSCREENINFO, 128)
+        self.line_length = struct.unpack_from("I", fix, 48)[0]
+        self.smem_len = struct.unpack_from("I", fix, 24)[0]
+        self.mm = mmap.mmap(self.fd, self.smem_len, mmap.MAP_SHARED,
+                            mmap.PROT_READ | mmap.PROT_WRITE)
+
+    def blit(self, img):
+        if img.size != (self.width, self.height):
+            img = img.resize((self.width, self.height))
+        if self.bpp == 32:
+            # BGRX when red sits at bit 16 (the usual little-endian layout).
+            raw = img.convert("RGB").tobytes("raw", "BGRX" if self.red_off == 16 else "RGBX")
+            stride = self.width * 4
+        elif self.bpp == 16:
+            raw = img.convert("RGB").tobytes("raw", "BGR;16")
+            stride = self.width * 2
+        else:
+            return
+        if stride == self.line_length:
+            self.mm.seek(0)
+            self.mm.write(raw)
+        else:
+            for y in range(self.height):
+                self.mm.seek(y * self.line_length)
+                self.mm.write(raw[y * stride:(y + 1) * stride])
+
+
+def fcntl_ioctl(fd, request, size):
+    import fcntl
+    return fcntl.ioctl(fd, request, b"\0" * size)
+
+
+# ------------------------------------------------------------------ input ----
+KEY_ESC = 1
+KEY_BACKSPACE = 14
+KEY_TAB = 15
+KEY_ENTER = 28
+KEY_LEFTSHIFT = 42
+KEY_RIGHTSHIFT = 54
+KEY_SPACE = 57
+KEY_UP = 103
+KEY_LEFT = 105
+KEY_RIGHT = 106
+KEY_DOWN = 108
+KEY_DELETE = 111
+
+LETTERS = {16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i",
+           24: "o", 25: "p", 30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h",
+           36: "j", 37: "k", 38: "l", 44: "z", 45: "x", 46: "c", 47: "v", 48: "b",
+           49: "n", 50: "m"}
+DIGITS = {2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9", 11: "0"}
+SHIFTED = {2: "!", 3: "@", 4: "#", 5: "$", 6: "%", 7: "^", 8: "&", 9: "*", 10: "(",
+           11: ")", 12: "_", 13: "+", 26: "{", 27: "}", 39: ":", 40: '"', 41: "~",
+           43: "|", 51: "<", 52: ">", 53: "?"}
+PLAIN = {12: "-", 13: "=", 26: "[", 27: "]", 39: ";", 40: "'", 41: "`", 43: "\\",
+         51: ",", 52: ".", 53: "/"}
+
+
+class Input:
+    """Keyboard events from every /dev/input/event* the machine exposes."""
+
+    def __init__(self):
+        self.fds = []
+        for path in sorted(glob.glob("/dev/input/event*")):
+            try:
+                self.fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+        self.shift = False
+
+    def events(self):
+        out = []
+        if not self.fds:
+            return out
+        ready, _, _ = select.select(self.fds, [], [], 0.05)
+        for fd in ready:
+            try:
+                data = os.read(fd, 24 * 64)
+            except OSError:
+                continue
+            for off in range(0, len(data) - 23, 24):
+                _, _, etype, code, value = struct.unpack_from("llHHi", data, off)
+                if etype != 1:          # EV_KEY only
+                    continue
+                if code in (KEY_LEFTSHIFT, KEY_RIGHTSHIFT):
+                    self.shift = value != 0
+                    continue
+                if value == 1:          # press
+                    out.append(code)
+        return out
+
+    def char(self, code):
+        if code in LETTERS:
+            return LETTERS[code].upper() if self.shift else LETTERS[code]
+        if code in DIGITS:
+            return SHIFTED.get(code, DIGITS[code]) if self.shift else DIGITS[code]
+        if code in PLAIN:
+            return SHIFTED.get(code, PLAIN[code]) if self.shift else PLAIN[code]
+        if code == KEY_SPACE:
+            return " "
+        return ""
+
+
+# ---------------------------------------------------------------- widgets ----
+class Field:
+    def __init__(self, label, kind="text", value="", options=None, masked=False,
+                 hint="", width=0):
+        self.label = label
+        self.kind = kind            # "text" | "select" | "action"
+        self.value = value
+        self.options = options or []
+        self.index = 0
+        self.masked = masked
+        self.hint = hint
+        self.width = width
+
+    def shown(self):
+        if self.kind == "select":
+            return self.options[self.index] if self.options else ""
+        if self.masked:
+            return "*" * len(self.value)
+        return self.value
+
+    def answer(self):
+        return self.shown()
+
+
+class Screen:
+    def __init__(self, title, subtitle, fields, note=""):
+        self.title = title
+        self.subtitle = subtitle
+        self.fields = fields
+        self.note = note
+
+
+# --------------------------------------------------------------- the app ----
+class Installer:
+    def __init__(self, fb=None, demo=False):
+        self.fb = fb
+        self.demo = demo
+        self.input = Input() if fb else None
+        self.page = 0
+        self.focus = 0
+        self.screens = self.build_screens()
+        self.message = ""
+
+    # -- data the screens offer ------------------------------------------------
+    @staticmethod
+    def adapters(demo=False):
+        if demo:
+            return ["enp1s0  Ethernet  52:54:00:40:da:9f  up",
+                    "wlxccd29b38f7aa  Wi-Fi  72:7e:e6:04:fc:f3  up"]
+        found = []
+        skip = ("lo", "docker", "veth", "virbr", "tun", "tap", "br-", "dummy")
+        for name in sorted(os.listdir("/sys/class/net")):
+            if name.startswith(skip):
+                continue
+            base = os.path.join("/sys/class/net", name)
+            try:
+                mac = open(os.path.join(base, "address")).read().strip()
+            except OSError:
+                mac = ""
+            kind = "Wi-Fi" if os.path.isdir(os.path.join(base, "wireless")) else "Ethernet"
+            try:
+                state = open(os.path.join(base, "operstate")).read().strip()
+            except OSError:
+                state = "unknown"
+            found.append("%s  %s  %s  %s" % (name, kind, mac, state))
+        return found or ["no network adapter found"]
+
+    @staticmethod
+    def disks(demo=False):
+        if demo:
+            return ["/dev/nvme0n1  232.9 GiB  Sample NVMe SSD",
+                    "/dev/sda  931.5 GiB  Sample SATA SSD"]
+        found = []
+        for name in sorted(os.listdir("/sys/block")):
+            if not (name.startswith("sd") or name.startswith("nvme")
+                    or name.startswith("vd") or name.startswith("hd")):
+                continue
+            base = os.path.join("/sys/block", name)
+            try:
+                sectors = int(open(os.path.join(base, "size")).read())
+            except (OSError, ValueError):
+                continue
+            gib = sectors * 512 / (1024 ** 3)
+            try:
+                model = open(os.path.join(base, "device/model")).read().strip()
+            except OSError:
+                model = ""
+            found.append("/dev/%s  %.1f GiB  %s" % (name, gib, model))
+        return found or ["no disk found"]
+
+    def build_screens(self):
+        langs = ["English", "Deutsch", "Français", "Español", "Italiano",
+                 "Português", "Nederlands", "Polski", "Русский", "日本語"]
+        countries = ["India", "United States", "United Kingdom", "Germany", "France",
+                     "Spain", "Italy", "Netherlands", "Poland", "Japan"]
+        layouts = ["us", "uk", "de", "fr", "es", "it", "nl", "pl", "ru", "jp"]
+
+        return [
+            Screen("Language and keyboard",
+                   "Everything on this page is what the installed system will use.",
+                   [Field("Language", "select", options=langs),
+                    Field("Country", "select", options=countries),
+                    Field("Keyboard layout", "select", options=layouts)]),
+            Screen("Network",
+                   "Pick the adapter that carries the node address, then fill in the address.",
+                   [Field("Network adapter", "select", options=self.adapters(self.demo)),
+                    Field("Address / CIDR", "text", "192.168.1.50/24",
+                          hint="the node's fixed address, with its prefix"),
+                    Field("Gateway", "text", "192.168.1.1"),
+                    Field("DNS server", "text", "1.1.1.1"),
+                    Field("Hostname", "text", "kubeos")]),
+            Screen("Account",
+                   "KubeOS is a root-only appliance: one password, and an address for alerts.",
+                   [Field("Root password", "text", masked=True),
+                    Field("Repeat password", "text", masked=True),
+                    Field("Email address", "text", "you@example.com",
+                          hint="used for system notifications")]),
+            Screen("Disk layout",
+                   "Pick the disk, then the sizes. Sizes are in GiB.",
+                   [Field("Disk", "select", options=self.disks(self.demo)),
+                    Field("Swap", "text", "4"),
+                    Field("Root", "text", "32"),
+                    Field("Minfree", "text", "8", hint="space kept unused on the disk"),
+                    Field("Data", "text", "rest", hint="pods and container images")]),
+            Screen("Review",
+                   "Check everything. Nothing has been written to disk yet.",
+                   []),
+        ]
+
+    # -- navigation ------------------------------------------------------------
+    def screen(self):
+        return self.screens[self.page]
+
+    def move(self, delta):
+        fields = self.screen().fields
+        if not fields:
+            return
+        self.focus = (self.focus + delta) % len(fields)
+
+    def change(self, delta):
+        f = self.screen().fields[self.focus]
+        if f.kind == "select" and f.options:
+            f.index = (f.index + delta) % len(f.options)
+
+    def type_char(self, ch):
+        f = self.screen().fields[self.focus]
+        if f.kind == "text":
+            f.value += ch
+
+    def backspace(self):
+        f = self.screen().fields[self.focus]
+        if f.kind == "text":
+            f.value = f.value[:-1]
+
+    def next_page(self):
+        if self.page < len(self.screens) - 1:
+            self.page += 1
+            self.focus = 0
+            self.message = ""
+
+    def prev_page(self):
+        if self.page > 0:
+            self.page -= 1
+            self.focus = 0
+            self.message = ""
+
+    def validate(self):
+        """Returns an error string, or "" when the page is complete."""
+        s = self.screen()
+        if s.title.startswith("Network"):
+            ip = s.fields[1].value
+            if "/" not in ip:
+                return "Address must include the prefix, for example 192.168.1.50/24"
+            if not s.fields[4].value.strip():
+                return "Hostname cannot be empty"
+        if s.title.startswith("Account"):
+            pw, again = s.fields[0].value, s.fields[1].value
+            if len(pw) < 6:
+                return "Root password must be at least 6 characters"
+            if pw != again:
+                return "The two passwords do not match"
+        if s.title.startswith("Disk"):
+            for f in s.fields[1:]:
+                if f.value != "rest" and not f.value.isdigit():
+                    return "%s must be a whole number of GiB" % f.label
+        return ""
+
+    def answers(self):
+        data = {}
+        for s in self.screens:
+            for f in s.fields:
+                data[f.label] = f.answer()
+        return data
+
+    # -- drawing ---------------------------------------------------------------
+    def render(self, width, height):
+        img = Image.new("RGB", (width, height), BG)
+        d = ImageDraw.Draw(img)
+        pad = max(28, width // 40)
+
+        # header: the wordmark, drawn in lime with the site's letter spacing
+        f_mark = font(FONT_BOLD, max(26, height // 26))
+        gap = max(2, width // 400)
+        mark_w = sum(d.textlength(ch, font=f_mark) for ch in "KUBEOS") + gap * 5
+        x = (width - mark_w) / 2
+        for ch in "KUBEOS":
+            d.text((x, pad - 6), ch, font=f_mark, fill=LIME)
+            x += d.textlength(ch, font=f_mark) + gap
+        f_small = font(FONT_MONO, max(12, height // 60))
+        d.text((width - pad - d.textlength("%d / %d" % (self.page + 1, len(self.screens)),
+                                           font=f_small), pad),
+               "%d / %d" % (self.page + 1, len(self.screens)), font=f_small, fill=DIM)
+        d.line([(pad, pad + f_mark.size + 10), (width - pad, pad + f_mark.size + 10)],
+               fill=LINE, width=1)
+
+        top = pad + f_mark.size + 34
+        s = self.screen()
+        f_title = font(FONT_BOLD, max(22, height // 30))
+        f_body = font(FONT_SANS, max(14, height // 46))
+        f_label = font(FONT_MONO, max(11, height // 62))
+        f_value = font(FONT_SANS, max(15, height // 42))
+
+        d.text((pad, top), s.title, font=f_title, fill=TEXT)
+        d.text((pad, top + f_title.size + 8), s.subtitle, font=f_body, fill=MUTED)
+        y = top + f_title.size + f_body.size + 34
+
+        if s.fields:
+            row_h = max(52, height // 13)
+            for i, f in enumerate(s.fields):
+                focused = i == self.focus
+                d.text((pad, y), f.label.upper(), font=f_label,
+                       fill=LIME if focused else DIM)
+                box_y = y + f_label.size + 6
+                box_h = row_h - f_label.size - 12
+                rect = [pad, box_y, width - pad, box_y + box_h]
+                d.rounded_rectangle(rect, radius=8, fill=RAISED,
+                                    outline=LIME if focused else LINE,
+                                    width=2 if focused else 1)
+                text = f.shown()
+                if f.kind == "select":
+                    text = "‹  " + text + "  ›"
+                d.text((pad + 14, box_y + (box_h - f_value.size) // 2), text,
+                       font=f_value, fill=TEXT if text else DIM)
+                if f.hint and focused:
+                    # inside the box, right-aligned, and only when it does not
+                    # collide with the value the user is typing
+                    hw = d.textlength(f.hint, font=f_label)
+                    vw = d.textlength(text, font=f_value)
+                    if vw + hw + 80 < (width - 2 * pad):
+                        d.text((width - pad - 14 - hw,
+                                box_y + (box_h - f_label.size) // 2),
+                               f.hint, font=f_label, fill=DIM)
+                y += row_h
+        else:
+            # review page: every answer as a label/value row
+            f_mono = font(FONT_MONO, max(12, height // 56))
+            for s2 in self.screens[:-1]:
+                d.text((pad, y), s2.title.upper(), font=f_label, fill=LIME)
+                y += f_label.size + 6
+                for f in s2.fields:
+                    d.text((pad + 8, y), f.label, font=f_mono, fill=MUTED)
+                    if f.masked:
+                        val = "(set)" if f.value else "(not set)"
+                    else:
+                        val = f.answer()
+                    d.text((pad + max(220, width // 3), y), val, font=f_mono, fill=BODY)
+                    y += f_mono.size + 6
+                y += 10
+
+        # footer: hints, and the message line above them
+        f_hint = font(FONT_MONO, max(11, height // 64))
+        if self.message:
+            d.text((pad, height - pad - f_hint.size * 3 - 10), self.message,
+                   font=f_hint, fill=LIME_BRIGHT)
+        hints = "Tab / arrows: move     Enter: next     Esc: back"
+        if self.page == len(self.screens) - 1:
+            hints = "Enter: install     Esc: back"
+        d.text((pad, height - pad - f_hint.size), hints, font=f_hint, fill=DIM)
+        return img
+
+    # -- the loop --------------------------------------------------------------
+    def run(self):
+        while True:
+            img = self.render(self.fb.width, self.fb.height)
+            self.fb.blit(img)
+            for code in self.input.events():
+                if code == KEY_TAB:
+                    self.move(1)
+                elif code == KEY_DOWN:
+                    if self.screen().fields and self.screen().fields[self.focus].kind == "select":
+                        self.change(1)
+                    else:
+                        self.move(1)
+                elif code == KEY_UP:
+                    if self.screen().fields and self.screen().fields[self.focus].kind == "select":
+                        self.change(-1)
+                    else:
+                        self.move(-1)
+                elif code in (KEY_LEFT, KEY_RIGHT):
+                    self.change(-1 if code == KEY_LEFT else 1)
+                elif code == KEY_BACKSPACE:
+                    self.backspace()
+                elif code == KEY_ENTER:
+                    if self.page == len(self.screens) - 1:
+                        self.finish()
+                        return
+                    err = self.validate()
+                    if err:
+                        self.message = err
+                    else:
+                        self.next_page()
+                elif code == KEY_ESC:
+                    self.prev_page()
+                else:
+                    ch = self.input.char(code)
+                    if ch:
+                        self.type_char(ch)
+
+    def finish(self):
+        out = "/run/kubeos-installer"
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "answers.json"), "w") as fh:
+            json.dump(self.answers(), fh, indent=2)
+        img = Image.new("RGB", (self.fb.width, self.fb.height), BG)
+        d = ImageDraw.Draw(img)
+        f = font(FONT_BOLD, max(24, self.fb.height // 28))
+        msg = "Answers saved - the install engine is the next step"
+        d.text(((self.fb.width - d.textlength(msg, font=f)) // 2,
+                self.fb.height // 2), msg, font=f, fill=LIME)
+        self.fb.blit(img)
+        time.sleep(3)
+
+
+def main(argv):
+    if "--png" in argv:
+        # Development mode: render every page to PNG, no framebuffer needed.
+        out = argv[argv.index("--png") + 1]
+        os.makedirs(out, exist_ok=True)
+        app = Installer(fb=None, demo=True)
+        for i in range(len(app.screens)):
+            app.page = i
+            app.focus = 1 if i == 1 else 0
+            app.render(1280, 800).save(os.path.join(out, "page-%d.png" % (i + 1)))
+        print("rendered %d pages into %s" % (len(app.screens), out))
+        return 0
+
+    app = Installer(fb=Framebuffer())
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
