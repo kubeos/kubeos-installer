@@ -1,0 +1,57 @@
+# KubeOS installer: syntax and headless-render check on every push.
+#
+# WHEN   on every push and pull request of kubeos-installer.
+# WHY    this repository is the source of the two Python scripts the ISO's installer
+#        runs; a syntax error or a broken render is only found when someone boots the
+#        ISO and the installer fails on tty1. Here GitHub runs the same two checks on a
+#        throwaway Ubuntu machine: py_compile both scripts, then render every page with
+#        --png (the installer's own headless mode) and fail if a page is missing.
+# WHAT IT DOES NOT DO: it does not build an ISO, does not touch a disk, does not need
+#        root, and does not sign or publish anything. The assets (lists.json, tlds.txt,
+#        wordmark.png) are not in this repository; the installer falls back to its
+#        built-in minimal lists and skips the wordmark, which is exactly what the
+#        render check needs to prove the code path works.
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: syntax and headless render
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Pillow and the DejaVu fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-pil fonts-dejavu-core
+
+      - name: Check the scripts are executable
+        run: |
+          test -x kubeos-installer
+          test -x kubeos-install-engine
+
+      - name: Compile both scripts
+        run: python3 -m py_compile kubeos-installer kubeos-install-engine
+
+      - name: Check the engine's command line
+        run: python3 kubeos-install-engine --help >/dev/null
+
+      - name: Render every installer page headlessly
+        run: |
+          out="$RUNNER_TEMP/installer-preview"
+          mkdir -p "$out"
+          ./kubeos-installer --png "$out"
+          test -s "$out/page-1.png"
+          test -s "$out/page-6.png"
+          test -s "$out/page-account.png"
+          test -s "$out/page-done.png"
+          ls -l "$out"
